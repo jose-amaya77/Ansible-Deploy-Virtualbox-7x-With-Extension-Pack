@@ -1,0 +1,219 @@
+- name: "Install VirtualBox on Ubuntu (20.04 / 22.04 / 24.04) and Extension Pack"
+  hosts: all
+  become: true
+
+  tasks:
+    - name: "Ensure prerequisites are installed"
+      apt:
+        name:
+          - bash
+          - curl
+          - gnupg
+          - software-properties-common
+          - apt-transport-https
+          - ca-certificates
+          - lsb-release
+          - mokutil
+        state: present
+        update_cache: true
+
+    - name: "Install build deps for VirtualBox kernel modules"
+      apt:
+        name:
+          - dkms
+          - build-essential
+          - "linux-headers-{{ ansible_kernel }}"
+        state: present
+
+    - name: "Download VirtualBox 2016 GPG key (ASCII)"
+      get_url:
+        url: https://www.virtualbox.org/download/oracle_vbox_2016.asc
+        dest: /usr/share/keyrings/virtualbox-2016.asc
+        mode: "0644"
+
+    - name: "Dearmor the key to binary format"
+      command: >
+        gpg --dearmor -o /usr/share/keyrings/virtualbox.gpg /usr/share/keyrings/virtualbox-2016.asc
+      args:
+        creates: /usr/share/keyrings/virtualbox.gpg
+
+    - name: "Get Ubuntu codename"
+      command: lsb_release -cs
+      register: ubuntu_codename
+      changed_when: false
+
+    - name: "Add VirtualBox APT repository (with signed-by)"
+      apt_repository:
+        filename: virtualbox
+        repo: "deb [arch=amd64 signed-by=/usr/share/keyrings/virtualbox.gpg] https://download.virtualbox.org/virtualbox/debian {{ ubuntu_codename.stdout }} contrib"
+        state: present
+
+    - name: "Update apt cache after adding repo"
+      apt:
+        update_cache: true
+
+    # Prefer newer VirtualBox for newer kernels
+    - name: "Check availability of VirtualBox 7.2 package"
+      shell: "apt-cache show virtualbox-7.2 >/dev/null 2>&1 && echo yes || echo no"
+      register: vb72_avail
+      changed_when: false
+
+    - name: "Check availability of VirtualBox 7.1 package"
+      shell: "apt-cache show virtualbox-7.1 >/dev/null 2>&1 && echo yes || echo no"
+      register: vb71_avail
+      changed_when: false
+
+    - name: "Choose VirtualBox package (7.2 > 7.1 > 7.0)"
+      set_fact:
+        vbox_pkg: >-
+          {{
+            'virtualbox-7.2' if vb72_avail.stdout == 'yes'
+            else ('virtualbox-7.1' if vb71_avail.stdout == 'yes' else 'virtualbox-7.0')
+          }}
+
+    - name: "Install selected VirtualBox package"
+      apt:
+        name:
+          - "{{ vbox_pkg }}"
+        state: present
+
+    - name: "Run vboxconfig to build/load kernel modules"
+      command: /sbin/vboxconfig
+      register: vboxconfig_result
+      changed_when: false
+      failed_when: vboxconfig_result.rc != 0
+
+    - name: "Check if vboxdrv module is loaded"
+      shell: "lsmod | awk '{print $1}' | grep -x vboxdrv || true"
+      register: vboxdrv_loaded
+      changed_when: false
+
+    - name: "Check Secure Boot state (informational)"
+      command: mokutil --sb-state
+      register: sb_state
+      changed_when: false
+      failed_when: false
+
+    - name: "Collect DKMS status (debug)"
+      shell: "dkms status || true"
+      register: dkms_status
+      changed_when: false
+
+    - name: "Collect vboxconfig log tail (debug)"
+      shell: "test -f /var/log/vboxconfig.log && tail -n 200 /var/log/vboxconfig.log || true"
+      register: vboxconfig_log_tail
+      changed_when: false
+
+    - name: "Fail with detailed logs if vboxdrv still not loaded"
+      fail:
+        msg: |
+          vboxdrv is NOT loaded after /sbin/vboxconfig.
+
+          Kernel: {{ ansible_kernel }}
+          Installed package: {{ vbox_pkg }}
+
+          Secure Boot status:
+          {{ sb_state.stdout | default('mokutil failed/unavailable') }}
+
+          dkms status:
+          {{ dkms_status.stdout | default('') }}
+
+          /var/log/vboxconfig.log (last 200 lines):
+          {{ vboxconfig_log_tail.stdout | default('') }}
+
+          Notes:
+          - If Secure Boot is enabled, module loading may be blocked until MOK enrollment/signing is completed.
+          - If Secure Boot is disabled, a kernel/API mismatch or build failure is likely; the log above usually says why.
+      when: vboxdrv_loaded.stdout | length == 0
+
+    # --- Version detection (shell-based, robust; also captures build) ---
+    - name: "Get VirtualBox version line"
+      shell: "VBoxManage --version 2>&1 | head -n1 | tr -d '[:space:]'"
+      args:
+        executable: /bin/bash
+      register: vbox_version_line
+      changed_when: false
+
+    - name: "Set VirtualBox version/build facts"
+      set_fact:
+        vbox_version_full: "{{ vbox_version_line.stdout }}"                       # e.g. 7.2.6r172322
+        vbox_version: "{{ vbox_version_line.stdout | regex_replace('r.*$', '') }}"  # e.g. 7.2.6
+        vbox_build: "{{ (vbox_version_line.stdout | regex_search('r([0-9]+)$', '\\1')) | default('', true) }}"  # e.g. 172322
+
+    - name: "Validate parsed VirtualBox version"
+      fail:
+        msg: |
+          Parsed vbox_version "{{ vbox_version }}" is not in X.Y.Z form.
+          Raw VBoxManage line:
+          {{ vbox_version_full }}
+      when: not (vbox_version is match('^[0-9]+\\.[0-9]+\\.[0-9]+$'))
+
+    - name: "Debug parsed version/build"
+      debug:
+        msg: "Parsed vbox_version={{ vbox_version }}, vbox_build={{ vbox_build }}, full={{ vbox_version_full }}"
+
+    # --- Extension Pack (7.2+ naming uses Oracle_VirtualBox_Extension_Pack...) ---
+    - name: "Download Extension Pack (no build suffix)"
+      get_url:
+        url: "https://download.virtualbox.org/virtualbox/{{ vbox_version }}/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}.vbox-extpack"
+        dest: "/tmp/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}.vbox-extpack"
+        mode: "0644"
+      register: extpack_dl
+      failed_when: false
+
+    - name: "Download Extension Pack (fallback with build suffix)"
+      get_url:
+        url: "https://download.virtualbox.org/virtualbox/{{ vbox_version }}/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}-{{ vbox_build }}.vbox-extpack"
+        dest: "/tmp/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}-{{ vbox_build }}.vbox-extpack"
+        mode: "0644"
+      when: extpack_dl.status_code is defined and extpack_dl.status_code == 404 and (vbox_build | length) > 0
+
+    - name: "Fail if Extension Pack download failed"
+      fail:
+        msg: |
+          Extension Pack download failed.
+          Tried:
+            - Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}.vbox-extpack
+            - Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}-{{ vbox_build }}.vbox-extpack
+
+          VBoxManage version line: {{ vbox_version_full }}
+      when:
+        - extpack_dl.status_code is defined
+        - extpack_dl.status_code != 200
+        - (vbox_build | length == 0) or
+          ((vbox_build | length) > 0 and
+           (not (lookup('ansible.builtin.fileglob', '/tmp/Oracle_VirtualBox_Extension_Pack-' ~ vbox_version ~ '-' ~ vbox_build ~ '.vbox-extpack', wantlist=True) | length > 0)) and
+           (not (lookup('ansible.builtin.fileglob', '/tmp/Oracle_VirtualBox_Extension_Pack-' ~ vbox_version ~ '.vbox-extpack', wantlist=True) | length > 0)))
+
+    - name: "Install Extension Pack (use whichever file exists)"
+      shell: |
+        set -e
+        if [ -f "/tmp/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}.vbox-extpack" ]; then
+          f="/tmp/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}.vbox-extpack"
+        else
+          f="/tmp/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}-{{ vbox_build }}.vbox-extpack"
+        fi
+        echo "y" | VBoxManage extpack install --replace "$f"
+      args:
+        executable: /bin/bash
+        creates: "/usr/lib/virtualbox/ExtensionPacks/Oracle_VM_VirtualBox_Extension_Pack"
+
+    - name: "Add invoking user to vboxusers group"
+      user:
+        name: "{{ ansible_env.SUDO_USER | default(ansible_user_id) }}"
+        groups: vboxusers
+        append: yes
+
+    - name: "Clean up downloaded Extension Pack(s)"
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/tmp/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}.vbox-extpack"
+        - "/tmp/Oracle_VirtualBox_Extension_Pack-{{ vbox_version }}-{{ vbox_build }}.vbox-extpack"
+      failed_when: false
+
+    - name: "Clean up ASCII key file"
+      file:
+        path: /usr/share/keyrings/virtualbox-2016.asc
+        state: absent
